@@ -1,0 +1,40 @@
+name: Expand checked-in app project
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/import-project.yml']
+
+permissions:
+  contents: write
+
+jobs:
+  import:
+    if: github.repository == 'crabcakes97/SunFlasher'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Replace source ZIP with tracked project files
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git symbolic-ref --short HEAD)" = main
+          test ! -e build-apk.sh
+          echo "90bfb99f4a38501d75809e059df447f1d2c619043f7a5c30d6c1def54288db75  source-import.zip" | sha256sum -c
+          python3 - <<'PY'
+          from pathlib import PurePosixPath
+          import zipfile
+          with zipfile.ZipFile("source-import.zip") as z:
+              allowed = {"assets", "res", "src", "test", "build-apk.sh", "README.md", ".gitignore", "make_icon.py", "AndroidManifest.xml"}
+              names = [PurePosixPath(i.filename) for i in z.infolist()]
+              assert len(set(names)) == len(names)
+              assert all(p.parts and p.parts[0] in allowed and ".." not in p.parts and not p.is_absolute() and p.suffix not in {".jks", ".keystore", ".apk"} for p in names)
+              assert {p.parts[0] for p in names} == allowed
+              z.extractall(".")
+          PY
+          git add -- assets res src test build-apk.sh README.md .gitignore make_icon.py AndroidManifest.xml
+          git update-index --chmod=+x build-apk.sh
+          git rm -- source-import.zip
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m "Track app source and build files directly"
+          git push origin HEAD:refs/heads/main
