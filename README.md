@@ -4,6 +4,11 @@ Allwinner recovery toolbox for Android 9+. A rooted Android phone can host a con
 
 **Status: proof of concept, in development.** USB host/peripheral role switching and device detection are known trouble spots. Use root or an active temporary-root session on the Android host for device operations. A successful build does not mean a tablet has been detected or flashed successfully.
 
+## What’s new in 1.2.2
+
+- The SD Card tab can detect external cards on phones where the slot appears as `mmcblk0` or reports a non-removable flag. It checks which disk backs Android storage instead of relying on the device name alone.
+- **Copy scan report** explains which disks were found, why they were included or excluded, and whether root access failed.
+
 ## USB troubleshooting
 
 - In **FEL → Scan**, only the Allwinner FEL USB ID `1f3a:efe8` counts as a match. Ordinary Android phones can show up as `USB seen`, but won't be labeled FEL.
