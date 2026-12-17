@@ -117,33 +117,66 @@ object Fastboot {
         return r
     }
 
-    /** Run an arbitrary shell command as root. */
-    fun runSu(cmd: String, onLine: (String) -> Unit, abortOn: ((String) -> Boolean)? = null): Result {
+    /**
+     * Run an arbitrary shell command as root. [timeoutMs] > 0 kills
+     * the process after that long and returns exit -2 with a note —
+     * a pending Magisk/KernelSU grant prompt otherwise blocks the
+     * read forever and the caller just looks frozen (SD scan, 1.2.2).
+     */
+    fun runSu(
+        cmd: String,
+        onLine: (String) -> Unit,
+        abortOn: ((String) -> Boolean)? = null,
+        timeoutMs: Long = 0,
+    ): Result {
         val out = StringBuilder()
         return try {
             val proc = ProcessBuilder("su", "-c", cmd)
                 .redirectErrorStream(true)
                 .start()
             var aborted = false
-            BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
-                var line: String?
-                while (reader.readLine().also { line = it } != null) {
-                    out.append(line).append('\n')
-                    onLine(line!!)
-                    if (abortOn != null && abortOn(line!!)) {
-                        // The command is about to block forever waiting
-                        // for a device. Kill it now and say what to do.
-                        val hint = "No fastboot device is answering. If 'fastboot devices' lists the phone, its fastboot session is stale. Restart the phone into fastboot mode and try again. If nothing is listed, plug the phone in over OTG and put it in fastboot mode."
-                        out.append(hint).append('\n')
-                        onLine(hint)
-                        proc.destroyForcibly()
-                        aborted = true
-                        break
+            var timedOut = false
+            val reader = Thread {
+                try {
+                    BufferedReader(InputStreamReader(proc.inputStream)).use { r ->
+                        var line: String?
+                        while (r.readLine().also { line = it } != null) {
+                            synchronized(out) { out.append(line).append('\n') }
+                            onLine(line!!)
+                            if (abortOn != null && abortOn(line!!)) {
+                                // The command is about to block forever waiting
+                                // for a device. Kill it now and say what to do.
+                                val hint = "No fastboot device is answering. If 'fastboot devices' lists the phone, its fastboot session is stale. Restart the phone into fastboot mode and try again. If nothing is listed, plug the phone in over OTG and put it in fastboot mode."
+                                synchronized(out) { out.append(hint).append('\n') }
+                                onLine(hint)
+                                proc.destroyForcibly()
+                                aborted = true
+                                break
+                            }
+                        }
                     }
+                } catch (_: Exception) {}
+            }
+            reader.isDaemon = true
+            reader.start()
+            if (timeoutMs > 0) {
+                if (!proc.waitFor(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                    timedOut = true
+                    proc.destroyForcibly()
                 }
             }
             val code = proc.waitFor()
-            if (aborted) Result(-1, out.toString()) else Result(code, out.toString())
+            reader.join(2000)
+            when {
+                timedOut -> {
+                    val note = "su timed out after ${timeoutMs / 1000}s — root grant prompt pending or su hung"
+                    synchronized(out) { out.append(note).append('\n') }
+                    onLine(note)
+                    Result(-2, synchronized(out) { out.toString() })
+                }
+                aborted -> Result(-1, synchronized(out) { out.toString() })
+                else -> Result(code, synchronized(out) { out.toString() })
+            }
         } catch (e: Exception) {
             out.append("ERROR: ${e.message}\n")
             onLine("ERROR: ${e.message}")
@@ -153,7 +186,7 @@ object Fastboot {
 
     /** Quick root check: `su -c id` should report uid=0. */
     fun hasRoot(onLine: (String) -> Unit): Boolean {
-        val r = runSu("id", onLine)
+        val r = runSu("id", onLine, timeoutMs = 30_000)
         val ok = r.exitCode == 0 && r.output.contains("uid=0")
         if (!ok) onLine("hasRoot: su exit=${r.exitCode} output='${r.output.trim()}'")
         return ok

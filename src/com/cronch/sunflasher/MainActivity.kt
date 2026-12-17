@@ -36,7 +36,7 @@ import java.io.File
 class MainActivity : Activity() {
 
     companion object {
-        const val APP_VERSION = "1.2.0"
+        const val APP_VERSION = "1.2.2"
         private const val REQ_FEL_WRITE_FILE = 101
         private const val REQ_FB_FLASH_FILE = 102
         private const val REQ_FW_IMG = 103
@@ -105,6 +105,8 @@ class MainActivity : Activity() {
     private lateinit var sdImageText: TextView
     private lateinit var sdCardsBox: LinearLayout
     private lateinit var sdTargetText: TextView
+    private lateinit var sdReportText: TextView
+    @Volatile private var sdLastReport: String = ""
     private lateinit var sdBar: UiStyle.BarView
     private lateinit var sdStatusText: TextView
 
@@ -1464,9 +1466,23 @@ class MainActivity : Activity() {
         target.addView(sdTargetText)
         target.addView(UiStyle.bodyText(
             this,
-            "Only removable cards are listed — SD slot or USB reader. Internal storage is never listed.",
+            "SD slot and USB reader cards are listed. Internal storage is never listed.",
             dim = true,
         ))
+        sdReportText = UiStyle.bodyText(this, "", dim = true)
+        sdReportText.typeface = android.graphics.Typeface.MONOSPACE
+        sdReportText.textSize = 11f
+        sdReportText.setTextIsSelectable(true)
+        target.addView(sdReportText)
+        target.addView(UiStyle.ghostButton(this, "Copy scan report") {
+            if (sdLastReport.isEmpty()) {
+                toast("Run Find cards first")
+            } else {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("SunFlasher scan report", sdLastReport))
+                toast("Scan report copied")
+            }
+        })
         box.addView(target)
         UiStyle.enter(target, 60)
 
@@ -1494,46 +1510,78 @@ class MainActivity : Activity() {
         return scroll
     }
 
+    private fun sdCardLabel(card: SdBoot.Card): String =
+        "${card.path}  •  ${fmtBytes(card.sizeBytes)}  •  ${card.kind}" +
+            "\nremovable flag: ${if (card.removable) "yes" else "no"}" +
+            (card.mountedAt?.let { "\nmounted at $it" } ?: "") +
+            (card.warning?.let { "\nwarning: $it" } ?: "") +
+            if (card.model.isNotEmpty()) "\n${card.model}" else ""
+
     private fun sdFindCards() {
         if (sdWriting) { toast("Write in progress"); return }
-        if (!rootOk) {
-            logLine("sdboot: no root on this phone — card scan needs root")
-            toast("Needs root on this phone")
-            return
-        }
         opStarted()
         Thread {
             try {
-                logLine("sdboot: scanning for removable cards")
+                // Temp root may have been gained after app start —
+                // re-check instead of trusting the startup probe.
+                // Either way the scan runs: it reports root failure
+                // itself, with evidence, instead of a bare "no card".
+                if (!rootOk) checkRoot()
+                logLine("sdboot: scanning for cards")
                 val scan = SdBoot.scan { logLine(it) }
+                if (scan.rootOk) rootOk = true
                 sdCards = scan.cards
+                sdLastReport = scan.report
                 if (sdSelected != null && scan.cards.none { it.name == sdSelected!!.name }) {
                     sdSelected = null
                 }
                 runOnUiThread {
                     sdCardsBox.removeAllViews()
-                    if (scan.cards.isEmpty()) {
-                        sdCardsBox.addView(UiStyle.bodyText(
+                    when {
+                        scan.suError != null -> sdCardsBox.addView(UiStyle.bodyText(
                             this,
-                            "No removable card found. Insert a card or plug in a USB reader, then Find cards again.",
+                            "Root failed, so the scan never ran. Grant SunFlasher root " +
+                                "in Magisk/KernelSU, then Find cards again. " +
+                                "This does not mean no card is inserted.",
+                            dim = false,
+                        ))
+                        !scan.rootOk -> sdCardsBox.addView(UiStyle.bodyText(
+                            this,
+                            "Scan ran without root, so it may be blind. " +
+                                "Grant SunFlasher root, then Find cards again.",
+                            dim = false,
+                        ))
+                        scan.cards.isEmpty() -> sdCardsBox.addView(UiStyle.bodyText(
+                            this,
+                            "No card listed. The scan report below says what was " +
+                                "seen and why — copy it and send it if the card is in.",
                             dim = true,
                         ))
-                        sdTargetText.text = "No card picked."
-                    } else {
-                        for (card in scan.cards) {
-                            val label = "${card.path}  •  ${fmtBytes(card.sizeBytes)}  •  ${card.kind}" +
-                                if (card.model.isNotEmpty()) "\n${card.model}" else ""
-                            sdCardsBox.addView(UiStyle.ghostButton(this, label) { sdPickCard(card) })
-                        }
-                        if (sdSelected == null) sdTargetText.text = "Tap a card above to pick it."
                     }
+                    for (card in scan.cards) {
+                        sdCardsBox.addView(
+                            UiStyle.ghostButton(this, sdCardLabel(card)) { sdPickCard(card) }
+                        )
+                    }
+                    if (scan.cards.isEmpty()) {
+                        sdTargetText.text = "No card picked."
+                    } else if (sdSelected == null) {
+                        sdTargetText.text = "Tap a card above to pick it."
+                    }
+                    sdReportText.text = scan.report
                 }
                 toast(
-                    if (scan.cards.isEmpty()) "No card found"
-                    else "${scan.cards.size} card(s) found — tap one"
+                    when {
+                        scan.suError != null -> "Root failed — see scan report"
+                        !scan.rootOk -> "No root — scan incomplete"
+                        scan.cards.isEmpty() -> "No card listed — see scan report"
+                        else -> "${scan.cards.size} card(s) found — tap one"
+                    }
                 )
             } catch (e: Exception) {
                 logLine("sdboot scan failed: ${e.message}")
+                sdLastReport = "SunFlasher card scan report\nSCAN CRASHED: ${e.message}"
+                runOnUiThread { sdReportText.text = sdLastReport }
                 toast("Scan failed — see log")
             } finally {
                 opFinished()
@@ -1544,8 +1592,7 @@ class MainActivity : Activity() {
     private fun sdPickCard(card: SdBoot.Card) {
         sdSelected = card
         logLine("sdboot: target picked — ${card.path} ${card.sizeBytes} bytes (${card.kind}) ${card.model}".trim())
-        sdTargetText.text = "Target: ${card.path}  •  ${fmtBytes(card.sizeBytes)}  •  ${card.kind}" +
-            if (card.model.isNotEmpty()) "\n${card.model}" else ""
+        sdTargetText.text = "Target: " + sdCardLabel(card)
         sdStatusText.text = "Card picked. Ready to write when the image is set."
     }
 
@@ -1567,7 +1614,10 @@ class MainActivity : Activity() {
             return
         }
         val msg = "Image: ${image.name} (${fmtBytes(image.length())})\n" +
-            "Card: ${card.path} (${fmtBytes(card.sizeBytes)}, ${card.kind})" +
+            "Card: ${card.path} (${fmtBytes(card.sizeBytes)}, ${card.kind}, " +
+            "removable flag ${if (card.removable) "yes" else "no"})" +
+            (card.mountedAt?.let { "\nMounted at $it — it will be unmounted first." } ?: "") +
+            (card.warning?.let { "\nWarning: $it." } ?: "") +
             (if (card.model.isNotEmpty()) "\n${card.model}" else "") +
             "\n\nEverything on this card gets erased. There is no undo.\n\nHold the ERASE + WRITE button to start."
         val dlg = AlertDialog.Builder(this)
@@ -1597,13 +1647,13 @@ class MainActivity : Activity() {
         Thread {
             try {
                 // Re-scan right before the destructive step: the
-                // card must still be there, still removable, still
-                // the same size, and still not internal storage.
+                // card must still be there, still listed (so still
+                // not internal storage), and still the same size.
                 logLine("sdboot: re-checking target before write")
                 val scan = SdBoot.scan { logLine(it) }
                 val card = scan.cards.firstOrNull { it.name == picked.name }
                 if (card == null) {
-                    logLine("sdboot: ${picked.path} is no longer a removable card — stopping, nothing written")
+                    logLine("sdboot: ${picked.path} is no longer listed as a card — stopping, nothing written")
                     runOnUiThread { sdStatusText.text = "Card changed or vanished. Nothing written. Find cards again." }
                     toast("Card changed — nothing written")
                     return@Thread
